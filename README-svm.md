@@ -2,8 +2,8 @@
 
 `svm` creates and manages a sandboxed macOS user for running AI agents, untrusted code, and general-purpose isolation. The sandbox user is an unprivileged macOS user with kernel-level restrictions via `sandbox-exec` — file writes are denied everywhere except the sandbox home and temp directories, and external drives are inaccessible.
 
-**Sandbox user:** `sandvault-<your-username>` (e.g., `sandvault-pat`)
-**Sandbox home:** `/Users/sandvault-<your-username>/`
+**Sandbox user:** `sandvault-<your-username>` (e.g., `sandvault-pat`), overridable with `--user`
+**Sandbox home:** `/Users/sandvault-<your-username>/` by default, overridable with `--home`
 
 ## Quick start
 
@@ -13,6 +13,23 @@
 ./svm ssh        # SSH in (works from other machines too)
 ./svm stop       # kill all sandbox processes
 ./svm uninstall  # remove everything
+```
+
+## Options
+
+Global options go **before** the command: `svm [options] <command> [args...]`. Anything after the command is forwarded untouched (so `svm run ls --user` passes `--user` to `ls`).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--user NAME` | `sandvault-<your-username>` | Sandbox user and group name. `NAME` is the full, literal name (not a suffix). |
+| `--home PATH` | `/Users/<user>` | Sandbox home directory. A bare name is placed under `/Users` (`/Users/PATH`); an absolute path (`/…`) is used as-is. |
+
+For commands other than `install`, the home is read from the sandbox user's account record — so once installed you only need `--user` to point at it. Pass `--home` to override the lookup.
+
+```bash
+svm --user devbox install         # create user 'devbox', home /Users/devbox
+svm --user devbox shell           # shell in (home read from the account)
+svm --home /opt/sandbox install   # default user, home at /opt/sandbox
 ```
 
 ## Commands

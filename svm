@@ -11,13 +11,16 @@ readonly SVM_VERSION="0.1.0"
 HOST_USER="${SUDO_USER:-$USER}"
 [[ -n "$HOST_USER" ]] || { echo >&2 "[svm] ERROR: Cannot determine host user (USER and SUDO_USER are both unset)"; exit 1; }
 readonly HOST_USER
-readonly SANDBOX_USER="sandvault-${HOST_USER}"
-readonly SANDBOX_GROUP="$SANDBOX_USER"
-readonly SANDBOX_HOME="/Users/${SANDBOX_USER}"
-readonly SUDOERS_FILE="/etc/sudoers.d/50-${SANDBOX_USER}"
-readonly SANDBOX_PROFILE="/var/sandvault/sandbox-${SANDBOX_USER}.sb"
 HOST_SHELL="$(dscl . -read "/Users/$HOST_USER" UserShell 2>/dev/null | awk '{print $2}')"
 readonly HOST_SHELL
+
+# Sandbox identity — resolved from CLI options (--user/--home) and the command
+# in resolve_identity(), called from main().
+SANDBOX_USER=""
+SANDBOX_GROUP=""
+SANDBOX_HOME=""
+SUDOERS_FILE=""
+SANDBOX_PROFILE=""
 
 info()  { echo >&2 "[svm] $*"; }
 warn()  { echo >&2 "[svm] WARNING: $*"; }
@@ -27,9 +30,61 @@ sandbox_user_exists()  { dscl . -read "/Users/$SANDBOX_USER" &>/dev/null 2>&1; }
 sandbox_group_exists() { dscl . -read "/Groups/$SANDBOX_GROUP" &>/dev/null 2>&1; }
 require_sandbox() { sandbox_user_exists || die "Sandbox user '$SANDBOX_USER' does not exist. Run 'svm install' first."; }
 
+# Turn a --home value into an absolute path: an absolute value is used as-is,
+# a bare name is placed under /Users (/Users/NAME).
+home_join() {
+    local v="$1"
+    if [[ "$v" == /* ]]; then echo "$v"; else echo "/Users/${v}"; fi
+}
+
+# Home to use when nothing is recorded yet (install, or a missing user):
+# /Users/<sandbox-user>.
+home_default() {
+    echo "/Users/${SANDBOX_USER}"
+}
+
+# Resolve the sandbox home for a command. --home always wins. For 'install' we
+# compute the default (the user may not exist yet); for other commands we read
+# the sandbox user's recorded home, falling back to the default if it cannot be
+# read.
+resolve_home() {
+    local cmd="$1" opt_home="$2" home_set="$3"
+    if [[ "$home_set" -eq 1 ]]; then home_join "$opt_home"; return; fi
+    if [[ "$cmd" == "install" ]]; then home_default; return; fi
+    local recorded
+    recorded="$(dscl . -read "/Users/$SANDBOX_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+    if [[ -n "$recorded" ]]; then echo "$recorded"; else home_default; fi
+}
+
+# Populate SANDBOX_USER, SANDBOX_GROUP, SANDBOX_HOME, SUDOERS_FILE, and
+# SANDBOX_PROFILE from the parsed options and the command being run.
+resolve_identity() {
+    local cmd="$1" opt_user="$2" user_set="$3" opt_home="$4" home_set="$5"
+
+    if [[ "$user_set" -eq 1 ]]; then SANDBOX_USER="$opt_user"; else SANDBOX_USER="sandvault-${HOST_USER}"; fi
+    readonly SANDBOX_USER
+    SANDBOX_GROUP="$SANDBOX_USER"
+    readonly SANDBOX_GROUP
+
+    SANDBOX_HOME="$(resolve_home "$cmd" "$opt_home" "$home_set")"
+    readonly SANDBOX_HOME
+
+    SUDOERS_FILE="/etc/sudoers.d/50-${SANDBOX_USER}"
+    readonly SUDOERS_FILE
+    SANDBOX_PROFILE="/var/sandvault/sandbox-${SANDBOX_USER}.sb"
+    readonly SANDBOX_PROFILE
+}
+
 show_help() {
     cat <<EOF
-Usage: svm <command> [args...]
+Usage: svm [options] <command> [args...]
+
+Options:
+  --user NAME   Sandbox user and group name (default: sandvault-<login>)
+  --home PATH   Sandbox home directory; a bare name is placed under /Users
+                (/Users/PATH), an absolute path (/...) is used as-is.
+                Default: /Users/<user>. Commands other than 'install' read the
+                home from the user record unless --home is given.
 
 Commands:
   install     Create sandbox user, group, sudoers, sandbox profile, home skeleton, SSH keys
@@ -54,9 +109,36 @@ show_version() {
 }
 
 main() {
-    [[ $# -ge 1 ]] || { show_help; exit 1; }
+    local opt_user="" opt_home="" user_set=0 home_set=0
 
-    local cmd="$1"
+    # Parse global options up to the command. Parsing stops at the first
+    # non-option token; everything from the command onward is left untouched so
+    # it can be forwarded verbatim to run/shell/ssh.
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --user)   [[ $# -ge 2 ]] || die "Option --user requires a value"; opt_user="$2"; user_set=1; shift 2 ;;
+            --user=*) opt_user="${1#*=}"; user_set=1; shift ;;
+            --home)   [[ $# -ge 2 ]] || die "Option --home requires a value"; opt_home="$2"; home_set=1; shift 2 ;;
+            --home=*) opt_home="${1#*=}"; home_set=1; shift ;;
+            --)       shift; break ;;
+            -h|--help|--version) break ;;
+            -*)       die "Unknown option: $1. Run 'svm help' for usage." ;;
+            *)        break ;;
+        esac
+    done
+
+    if [[ "$user_set" -eq 1 ]]; then
+        [[ -n "$opt_user" ]] || die "Option --user requires a non-empty value"
+        [[ "$opt_user" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || die "Invalid --user value: '$opt_user'"
+    fi
+    if [[ "$home_set" -eq 1 && -z "$opt_home" ]]; then
+        die "Option --home requires a non-empty value"
+    fi
+
+    local cmd="${1:-}"
+    resolve_identity "$cmd" "$opt_user" "$user_set" "$opt_home" "$home_set"
+
+    [[ -n "$cmd" ]] || { show_help; exit 1; }
     shift
 
     case "$cmd" in
@@ -589,9 +671,11 @@ cmd_status() {
     fi
 
     # Check SSH
-    local nkeys
-    nkeys="$(sudo -u "$SANDBOX_USER" wc -l < <(sudo -u "$SANDBOX_USER" cat "${SANDBOX_HOME}/.ssh/authorized_keys" 2>/dev/null) 2>/dev/null || true)"
-    if [[ -n "$nkeys" && "$nkeys" -gt 0 ]] 2>/dev/null; then
+    local auth_keys="${SANDBOX_HOME}/.ssh/authorized_keys" nkeys=0
+    if sudo -u "$SANDBOX_USER" test -r "$auth_keys" 2>/dev/null; then
+        nkeys="$(sudo -u "$SANDBOX_USER" grep -c '^' "$auth_keys" 2>/dev/null || true)"
+    fi
+    if [[ "${nkeys:-0}" -gt 0 ]]; then
         echo "SSH keys:        $nkeys"
     else
         echo "SSH keys:        none"

@@ -2,8 +2,8 @@
 
 `svl` creates and manages a sandboxed Linux user for running AI agents, untrusted code, and general-purpose isolation. The sandbox user is a plain unprivileged Linux user — security comes from standard Unix user/group separation.
 
-**Sandbox user:** `sandvault-<your-username>` (e.g., `sandvault-ubuntu`)
-**Sandbox home:** `~/<your-username>/sandvault/`
+**Sandbox user:** `sandvault-<your-username>` (e.g., `sandvault-ubuntu`), overridable with `--user`
+**Sandbox home:** `~/sandvault/` by default, overridable with `--home`
 
 ## Quick start
 
@@ -13,6 +13,23 @@
 ./svl ssh        # SSH in (works from other machines too)
 ./svl stop       # kill all sandbox processes
 ./svl uninstall  # remove everything
+```
+
+## Options
+
+Global options go **before** the command: `svl [options] <command> [args...]`. Anything after the command is forwarded untouched (so `svl run ls --user` passes `--user` to `ls`).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--user NAME` | `sandvault-<your-username>` | Sandbox user and group name. `NAME` is the full, literal name (not a suffix). |
+| `--home PATH` | `~/sandvault` (or `~/NAME` when `--user` is given) | Sandbox home directory. A bare name is taken relative to your home (`~/PATH`); an absolute path (`/…`) is used as-is. |
+
+For commands other than `install`, the home is read from the sandbox user's `passwd` entry — so once installed you only need `--user` to point at it. Pass `--home` to override the lookup.
+
+```bash
+svl --user devbox install        # create user 'devbox', home ~/devbox
+svl --user devbox shell          # shell in (home read from passwd)
+svl --home /srv/sandbox install  # default user, home at /srv/sandbox
 ```
 
 ## Commands
